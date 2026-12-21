@@ -1,3 +1,4 @@
+
 name: Build MaterialGram
 
 on:
@@ -8,7 +9,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 45
 
     steps:
@@ -24,21 +25,23 @@ jobs:
 
           RELEASE_TAG="1.0"
           mkdir -p release_asset
+
           gh release download "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --pattern "*.zip" \
             --dir release_asset
 
           ASSET_COUNT="$(find release_asset -maxdepth 1 -type f -iname '*.zip' | wc -l | tr -d ' ')"
+
           if [[ "$ASSET_COUNT" != "1" ]]; then
-            echo "ERROR: Expected exactly one ZIP asset in Release ${RELEASE_TAG}; found ${ASSET_COUNT}."
-            echo "Files downloaded:"
+            echo "ERROR: Expected exactly one ZIP asset."
             find release_asset -maxdepth 1 -type f -print
             exit 1
           fi
 
           IPA_ASSET="$(find release_asset -maxdepth 1 -type f -iname '*.zip' -print -quit)"
           cp "$IPA_ASSET" Telegram.ipa
+
           test -s Telegram.ipa
           unzip -tq Telegram.ipa
 
@@ -46,13 +49,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           python3 -m venv .venv
-          .venv/bin/python -m pip install --disable-pip-version-check --quiet pillow
+          .venv/bin/python -m pip install \
+            --disable-pip-version-check --quiet pillow
 
       - name: Build MaterialGram dylib
         shell: bash
         run: |
           set -euo pipefail
+
           test -s MaterialGram.m
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 
@@ -81,18 +87,24 @@ jobs:
             https://github.com/tyilo/insert_dylib.git \
             insert_dylib_src
 
+          mkdir -p insert_build
+
           xcodebuild \
             -project insert_dylib_src/insert_dylib.xcodeproj \
+            -target insert_dylib \
             -configuration Release \
-            -derivedDataPath "$PWD/insert_derived" \
-            -quiet
+            -quiet \
+            CONFIGURATION_BUILD_DIR="$PWD/insert_build"
 
-          INSERT_BIN="$(find insert_derived -type f -name insert_dylib -perm -111 -print -quit)"
+          INSERT_BIN="$(find insert_build -type f -name insert_dylib -perm -111 -print -quit)"
+
           if [[ -z "$INSERT_BIN" ]]; then
-            echo "ERROR: insert_dylib executable was not produced."
+            echo "ERROR: insert_dylib executable not found"
+            find insert_build -type f
             exit 1
           fi
-          echo "INSERT_DYLIB=$INSERT_BIN" >> "$GITHUB_ENV"
+
+          echo "INSERT_DYLIB=$PWD/$INSERT_BIN" >> "$GITHUB_ENV"
 
       - name: Patch Telegram IPA
         shell: bash
@@ -101,33 +113,41 @@ jobs:
 
           rm -rf ipa_work output
           mkdir -p ipa_work output
+
           unzip -q Telegram.ipa -d ipa_work
 
           APP="$(find ipa_work/Payload -maxdepth 1 -type d -name '*.app' -print -quit)"
+
           if [[ -z "$APP" || ! -s "$APP/Info.plist" ]]; then
-            echo "ERROR: IPA does not contain Payload/*.app/Info.plist."
+            echo "ERROR: Invalid IPA structure"
             exit 1
           fi
 
           BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")
           EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Info.plist")
           VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Info.plist")
+
           BIN="$APP/$EXECUTABLE"
 
           echo "App: $BUNDLE_ID"
           echo "Version: $VERSION"
+
           if [[ "$BUNDLE_ID" != "ph.telegra.Telegraph" ]]; then
-            echo "ERROR: This IPA is not the expected Telegram app."
+            echo "ERROR: Unexpected Bundle ID"
             exit 1
           fi
+
           if [[ ! -s "$BIN" ]]; then
-            echo "ERROR: Main executable not found: $BIN"
+            echo "ERROR: Main executable not found"
             exit 1
           fi
 
           .venv/bin/python patch_app.py "$APP"
+
           mkdir -p "$APP/Frameworks"
-          cp MaterialGram.dylib "$APP/Frameworks/MaterialGram.dylib"
+
+          cp MaterialGram.dylib \
+            "$APP/Frameworks/MaterialGram.dylib"
 
           "$INSERT_DYLIB" \
             --inplace \
@@ -137,8 +157,9 @@ jobs:
             "$BIN"
 
           test -s "$APP/Frameworks/MaterialGram.dylib"
-          mkdir -p output
+
           (cd ipa_work && /usr/bin/zip -qry ../output/MaterialGram.ipa Payload)
+
           test -s output/MaterialGram.ipa
           unzip -tq output/MaterialGram.ipa
 
