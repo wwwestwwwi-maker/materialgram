@@ -111,34 +111,44 @@ jobs:
         run: |
           set -euo pipefail
 
-          rm -rf ipa_work output
+          rm -rf ipa_work output package
           mkdir -p ipa_work output
 
           unzip -q Telegram.ipa -d ipa_work
 
-          APP="$(find ipa_work/Payload -maxdepth 1 -type d -name '*.app' -print -quit)"
+          echo "Searching for Telegram.app..."
 
-          if [[ -z "$APP" || ! -s "$APP/Info.plist" ]]; then
-            echo "ERROR: Invalid IPA structure"
+          APP="$(find ipa_work -type d -name '*.app' -print -quit)"
+
+          if [[ -z "$APP" ]]; then
+            echo "ERROR: No .app directory found"
+            echo "Archive contents:"
+            find ipa_work -maxdepth 5 -print
             exit 1
           fi
 
-          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")
-          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Info.plist")
-          VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Info.plist")
+          echo "Found app: $APP"
+
+          if [[ ! -s "$APP/Info.plist" ]]; then
+            echo "ERROR: Info.plist missing"
+            exit 1
+          fi
+
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy \
+            -c 'Print CFBundleIdentifier' "$APP/Info.plist")
+
+          EXECUTABLE=$(/usr/libexec/PlistBuddy \
+            -c 'Print CFBundleExecutable' "$APP/Info.plist")
+
+          if [[ "$BUNDLE_ID" != "ph.telegra.Telegraph" ]]; then
+            echo "ERROR: Unexpected Bundle ID: $BUNDLE_ID"
+            exit 1
+          fi
 
           BIN="$APP/$EXECUTABLE"
 
-          echo "App: $BUNDLE_ID"
-          echo "Version: $VERSION"
-
-          if [[ "$BUNDLE_ID" != "ph.telegra.Telegraph" ]]; then
-            echo "ERROR: Unexpected Bundle ID"
-            exit 1
-          fi
-
           if [[ ! -s "$BIN" ]]; then
-            echo "ERROR: Main executable not found"
+            echo "ERROR: Main executable missing"
             exit 1
           fi
 
@@ -158,10 +168,18 @@ jobs:
 
           test -s "$APP/Frameworks/MaterialGram.dylib"
 
-          (cd ipa_work && /usr/bin/zip -qry ../output/MaterialGram.ipa Payload)
+          mkdir -p package/Payload
+
+          cp -R "$APP" package/Payload/
+
+          cd package
+          /usr/bin/zip -qry ../output/MaterialGram.ipa Payload
+          cd ..
 
           test -s output/MaterialGram.ipa
           unzip -tq output/MaterialGram.ipa
+
+          echo "MaterialGram IPA created successfully!"
 
       - name: Upload built IPA
         uses: actions/upload-artifact@v4
