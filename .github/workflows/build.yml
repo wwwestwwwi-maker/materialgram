@@ -1,13 +1,7 @@
-
 name: Build MaterialGram
 
 on:
   workflow_dispatch:
-    inputs:
-      ipa_url:
-        description: "Direct URL to original Telegram IPA"
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -15,17 +9,49 @@ permissions:
 jobs:
   build:
     runs-on: macos-14
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download Telegram IPA from Release 1.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE_TAG="1.0"
+          mkdir -p release_asset
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "*.zip" \
+            --dir release_asset
+
+          mapfile -t IPA_ASSETS < <(find release_asset -maxdepth 1 -type f -iname '*.zip' -print)
+          if [[ "${#IPA_ASSETS[@]}" -ne 1 ]]; then
+            echo "ERROR: Expected exactly one ZIP asset in Release ${RELEASE_TAG}; found ${#IPA_ASSETS[@]}."
+            echo "Files downloaded:"
+            find release_asset -maxdepth 1 -type f -print
+            exit 1
+          fi
+
+          cp "${IPA_ASSETS[0]}" Telegram.ipa
+          test -s Telegram.ipa
+          unzip -tq Telegram.ipa
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --disable-pip-version-check --quiet pillow
 
       - name: Build MaterialGram dylib
         shell: bash
         run: |
           set -euo pipefail
-
+          test -s MaterialGram.m
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
 
           clang -dynamiclib \
@@ -60,67 +86,46 @@ jobs:
             -quiet
 
           INSERT_BIN="$(find insert_derived -type f -name insert_dylib -perm -111 -print -quit)"
-
           if [[ -z "$INSERT_BIN" ]]; then
-            echo "ERROR: insert_dylib not found"
+            echo "ERROR: insert_dylib executable was not produced."
             exit 1
           fi
-
           echo "INSERT_DYLIB=$INSERT_BIN" >> "$GITHUB_ENV"
 
-      - name: Download and patch IPA
-        env:
-          IPA_URL: ${{ inputs.ipa_url }}
+      - name: Patch Telegram IPA
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ "$IPA_URL" != https://* ]]; then
-            echo "ERROR: HTTPS URL required"
-            exit 1
-          fi
-
-          python3 -m venv .venv
-          .venv/bin/pip install --disable-pip-version-check --quiet pillow
-
-          curl --fail --location --retry 3 \
-            --retry-delay 2 \
-            "$IPA_URL" \
-            -o original.ipa
-
-          unzip -tq original.ipa
-
-          rm -rf ipa_work
-          mkdir -p ipa_work
-
-          unzip -q original.ipa -d ipa_work
+          rm -rf ipa_work output
+          mkdir -p ipa_work output
+          unzip -q Telegram.ipa -d ipa_work
 
           APP="$(find ipa_work/Payload -maxdepth 1 -type d -name '*.app' -print -quit)"
-
-          if [[ -z "$APP" || ! -f "$APP/Info.plist" ]]; then
-            echo "ERROR: Invalid IPA structure"
+          if [[ -z "$APP" || ! -s "$APP/Info.plist" ]]; then
+            echo "ERROR: IPA does not contain Payload/*.app/Info.plist."
             exit 1
           fi
 
-          .venv/bin/python patch_app.py "$APP"
-
-          mkdir -p "$APP/Frameworks"
-
-          cp MaterialGram.dylib \
-            "$APP/Frameworks/MaterialGram.dylib"
-
-          EXECUTABLE=$(
-            /usr/libexec/PlistBuddy \
-              -c 'Print CFBundleExecutable' \
-              "$APP/Info.plist"
-          )
-
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$APP/Info.plist")
+          EXECUTABLE=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Info.plist")
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$APP/Info.plist")
           BIN="$APP/$EXECUTABLE"
 
-          if [[ ! -f "$BIN" ]]; then
-            echo "ERROR: Main executable not found"
+          echo "App: $BUNDLE_ID"
+          echo "Version: $VERSION"
+          if [[ "$BUNDLE_ID" != "ph.telegra.Telegraph" ]]; then
+            echo "ERROR: This IPA is not the expected Telegram app."
             exit 1
           fi
+          if [[ ! -s "$BIN" ]]; then
+            echo "ERROR: Main executable not found: $BIN"
+            exit 1
+          fi
+
+          python3 patch_app.py "$APP"
+          mkdir -p "$APP/Frameworks"
+          cp MaterialGram.dylib "$APP/Frameworks/MaterialGram.dylib"
 
           "$INSERT_DYLIB" \
             --inplace \
@@ -129,21 +134,16 @@ jobs:
             '@executable_path/Frameworks/MaterialGram.dylib' \
             "$BIN"
 
+          test -s "$APP/Frameworks/MaterialGram.dylib"
           mkdir -p output
-
-          (
-            cd ipa_work
-            /usr/bin/zip -qry ../output/MaterialGram.ipa Payload
-          )
-
+          (cd ipa_work && /usr/bin/zip -qry ../output/MaterialGram.ipa Payload)
           test -s output/MaterialGram.ipa
           unzip -tq output/MaterialGram.ipa
 
-      - name: Upload IPA
+      - name: Upload built IPA
         uses: actions/upload-artifact@v4
         with:
-          name: MaterialGram
+          name: MaterialGram-IPA
+          path: output/MaterialGram.ipa
           if-no-files-found: error
-          path: |
-            output/MaterialGram.ipa
-            MaterialGram.dylib
+          retention-days: 7
