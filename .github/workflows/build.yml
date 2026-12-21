@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-15-intel
     timeout-minutes: 45
 
     steps:
@@ -29,15 +29,16 @@ jobs:
             --pattern "*.zip" \
             --dir release_asset
 
-          mapfile -t IPA_ASSETS < <(find release_asset -maxdepth 1 -type f -iname '*.zip' -print)
-          if [[ "${#IPA_ASSETS[@]}" -ne 1 ]]; then
-            echo "ERROR: Expected exactly one ZIP asset in Release ${RELEASE_TAG}; found ${#IPA_ASSETS[@]}."
+          ASSET_COUNT="$(find release_asset -maxdepth 1 -type f -iname '*.zip' | wc -l | tr -d ' ')"
+          if [[ "$ASSET_COUNT" != "1" ]]; then
+            echo "ERROR: Expected exactly one ZIP asset in Release ${RELEASE_TAG}; found ${ASSET_COUNT}."
             echo "Files downloaded:"
             find release_asset -maxdepth 1 -type f -print
             exit 1
           fi
 
-          cp "${IPA_ASSETS[0]}" Telegram.ipa
+          IPA_ASSET="$(find release_asset -maxdepth 1 -type f -iname '*.zip' -print -quit)"
+          cp "$IPA_ASSET" Telegram.ipa
           test -s Telegram.ipa
           unzip -tq Telegram.ipa
 
@@ -45,7 +46,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m pip install --disable-pip-version-check --quiet pillow
+          python3 -m venv .venv
+          .venv/bin/python -m pip install --disable-pip-version-check --quiet pillow
 
       - name: Build MaterialGram dylib
         shell: bash
@@ -123,7 +125,7 @@ jobs:
             exit 1
           fi
 
-          python3 patch_app.py "$APP"
+          .venv/bin/python patch_app.py "$APP"
           mkdir -p "$APP/Frameworks"
           cp MaterialGram.dylib "$APP/Frameworks/MaterialGram.dylib"
 
