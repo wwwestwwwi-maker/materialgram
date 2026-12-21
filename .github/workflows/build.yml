@@ -1,0 +1,149 @@
+
+name: Build MaterialGram
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Direct URL to original Telegram IPA"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build MaterialGram dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+
+          clang -dynamiclib \
+            -arch arm64 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=15.0 \
+            -fobjc-arc \
+            -fmodules \
+            -O2 \
+            -framework UIKit \
+            -framework Foundation \
+            -framework QuartzCore \
+            -install_name '@executable_path/Frameworks/MaterialGram.dylib' \
+            -o MaterialGram.dylib \
+            MaterialGram.m
+
+          test -s MaterialGram.dylib
+
+      - name: Build insert_dylib
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone --depth 1 \
+            https://github.com/tyilo/insert_dylib.git \
+            insert_dylib_src
+
+          xcodebuild \
+            -project insert_dylib_src/insert_dylib.xcodeproj \
+            -configuration Release \
+            -derivedDataPath "$PWD/insert_derived" \
+            -quiet
+
+          INSERT_BIN="$(find insert_derived -type f -name insert_dylib -perm -111 -print -quit)"
+
+          if [[ -z "$INSERT_BIN" ]]; then
+            echo "ERROR: insert_dylib not found"
+            exit 1
+          fi
+
+          echo "INSERT_DYLIB=$INSERT_BIN" >> "$GITHUB_ENV"
+
+      - name: Download and patch IPA
+        env:
+          IPA_URL: ${{ inputs.ipa_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$IPA_URL" != https://* ]]; then
+            echo "ERROR: HTTPS URL required"
+            exit 1
+          fi
+
+          python3 -m venv .venv
+          .venv/bin/pip install --disable-pip-version-check --quiet pillow
+
+          curl --fail --location --retry 3 \
+            --retry-delay 2 \
+            "$IPA_URL" \
+            -o original.ipa
+
+          unzip -tq original.ipa
+
+          rm -rf ipa_work
+          mkdir -p ipa_work
+
+          unzip -q original.ipa -d ipa_work
+
+          APP="$(find ipa_work/Payload -maxdepth 1 -type d -name '*.app' -print -quit)"
+
+          if [[ -z "$APP" || ! -f "$APP/Info.plist" ]]; then
+            echo "ERROR: Invalid IPA structure"
+            exit 1
+          fi
+
+          .venv/bin/python patch_app.py "$APP"
+
+          mkdir -p "$APP/Frameworks"
+
+          cp MaterialGram.dylib \
+            "$APP/Frameworks/MaterialGram.dylib"
+
+          EXECUTABLE=$(
+            /usr/libexec/PlistBuddy \
+              -c 'Print CFBundleExecutable' \
+              "$APP/Info.plist"
+          )
+
+          BIN="$APP/$EXECUTABLE"
+
+          if [[ ! -f "$BIN" ]]; then
+            echo "ERROR: Main executable not found"
+            exit 1
+          fi
+
+          "$INSERT_DYLIB" \
+            --inplace \
+            --strip-codesig \
+            --all-yes \
+            '@executable_path/Frameworks/MaterialGram.dylib' \
+            "$BIN"
+
+          mkdir -p output
+
+          (
+            cd ipa_work
+            /usr/bin/zip -qry ../output/MaterialGram.ipa Payload
+          )
+
+          test -s output/MaterialGram.ipa
+          unzip -tq output/MaterialGram.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: MaterialGram
+          if-no-files-found: error
+          path: |
+            output/MaterialGram.ipa
+            MaterialGram.dylib
